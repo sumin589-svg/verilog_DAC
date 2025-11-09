@@ -1,0 +1,379 @@
+`timescale 1ns / 1ps
+module oneshot (
+    input clk, 
+    input rst, 
+    input [8:0] btn, 
+    output reg [8:0] btn_trig
+);
+    reg [8:0] btn_reg; 
+    always @(negedge rst or posedge clk) begin
+        if (!rst) begin
+            btn_reg  <= 9'b0_0000_0000;
+            btn_trig <= 9'b0_0000_0000;
+        end else begin
+            btn_reg <= btn;
+            btn_trig <= (btn & ~btn_reg) | (btn_trig & ~(btn | btn_reg));
+        end
+    end
+endmodule
+
+module DAC_E_Top(
+    // 공통 입력
+    input clk, 
+    input rst, 
+    input [8:0] btn,       // 9개 버튼
+    input add_sel,     // DAC A/B 선택
+    
+    // DAC + LED 출력 (D항목과 동일)
+    output reg dac_csn, 
+    output reg dac_ldacn, 
+    output reg dac_wrn, 
+    output reg dac_a_b, 
+    output reg [7:0] dac_d,     
+    output reg [7:0] led_out,   // dac_d_temp 값을 바로 표시
+    
+    // 7-Segment 출력
+    output reg [7:0] seg_an,    // 7-seg Anode (Active Low)
+    output reg [7:0] seg_data,  // 7-seg Cathode (A-G, DP / Active Low)
+    
+    // Text-LCD 출력
+    output reg LCD_E,
+    output reg LCD_RS,
+    output reg LCD_RW,
+    output reg [7:0] LCD_DATA
+);
+
+reg [7:0] dac_d_temp;
+reg [7:0] dac_fsm_cnt;
+wire [8:0] btn_t;
+reg [1:0] dac_state;
+parameter DAC_DELAY   = 2'b00;
+parameter DAC_SET_WRN = 2'b01;
+parameter DAC_UP_DATA = 2'b10;
+
+reg [19:0] seg_clk_div; // 100MHz -> 100Hz (10ms) / 8 digits = 1.25ms (800Hz)
+reg [2:0] seg_select;   // 3자리 선택 (0~7)
+reg [7:0] seg_an_reg;
+reg [7:0] seg_data_reg;
+reg [3:0] seg_digit_100, seg_digit_10, seg_digit_1;
+
+
+reg [26:0] lcd_cnt;      // LCD 타이밍을 위한 카운터 (약 1.3초 주기)
+reg [5:0] lcd_state;    // LCD FSM 상태
+reg [7:0] lcd_char_100, lcd_char_10, lcd_char_1; // ASCII 변환 값
+
+oneshot u_oneshot (
+    .clk(clk), 
+    .rst(rst), 
+    .btn(btn), 
+    .btn_trig(btn_t)
+);
+
+always @(posedge clk or negedge rst) begin
+    if (!rst)
+        dac_state <= DAC_DELAY;
+    else
+        case(dac_state)
+            DAC_DELAY:   
+                if (dac_fsm_cnt == 200) dac_state <= DAC_SET_WRN;
+            DAC_SET_WRN: 
+                if (dac_fsm_cnt == 50) dac_state <= DAC_UP_DATA;
+            DAC_UP_DATA: 
+                if (dac_fsm_cnt == 30) dac_state <= DAC_DELAY;
+        endcase
+end
+
+always @(posedge clk or negedge rst) begin
+    if (!rst)
+        dac_fsm_cnt <= 0;
+    else
+        case(dac_state)
+            DAC_DELAY:   
+                if(dac_fsm_cnt >= 200) dac_fsm_cnt <= 0;
+                else dac_fsm_cnt <= dac_fsm_cnt + 1;
+            DAC_SET_WRN: 
+                if(dac_fsm_cnt >= 50) dac_fsm_cnt <= 0;
+                else dac_fsm_cnt <= dac_fsm_cnt + 1;
+            DAC_UP_DATA: 
+                if(dac_fsm_cnt >= 30) dac_fsm_cnt <= 0;
+                else dac_fsm_cnt <= dac_fsm_cnt + 1;
+        endcase
+end
+
+always @(posedge clk or negedge rst) begin
+    if (!rst)
+        dac_wrn <= 1;
+    else
+        case(dac_state)
+            DAC_DELAY:   
+                dac_wrn <= 1; 
+            DAC_SET_WRN: 
+                dac_wrn <= 0; 
+            DAC_UP_DATA: 
+                dac_d <= dac_d_temp; // DAC 값 업데이트
+        endcase
+end
+
+always @(posedge clk or negedge rst) begin
+    if (!rst) begin
+        dac_d_temp <= 8'b0000_0000;
+        led_out    <= 8'b0000_0000;
+    end else begin
+        // btn_t[0]: 1번(-1), btn_t[2]: 3번(+1), btn_t[3]: 4번(-2)
+        // btn_t[5]: 6번(+2), btn_t[6]: 7번(-8), btn_t[8]: 9번(+8)
+        if (btn_t == 9'b0_0000_0001)      dac_d_temp <= dac_d_temp - 1;
+        else if (btn_t == 9'b0_0000_0100) dac_d_temp <= dac_d_temp + 1;
+        else if (btn_t == 9'b0_0000_1000) dac_d_temp <= dac_d_temp - 2;
+        else if (btn_t == 9'b0_0010_0000) dac_d_temp <= dac_d_temp + 2;
+        else if (btn_t == 9'b0_0100_0000) dac_d_temp <= dac_d_temp - 8;
+        else if (btn_t == 9'b1_0000_0000) dac_d_temp <= dac_d_temp + 8;
+        
+        led_out <= dac_d_temp; // LED 출력은 dac_d_temp 값을 바로 반영
+    end
+end
+
+always @(posedge clk) begin
+    dac_csn   <= 0; 
+    dac_ldacn <= 0; 
+    dac_a_b   <= add_sel;
+end
+
+always @(posedge clk or negedge rst) begin
+    if (!rst) begin
+        seg_digit_100 <= 0;
+        seg_digit_10  <= 0;
+        seg_digit_1   <= 0;
+    end else begin
+        seg_digit_100 <= dac_d_temp / 100;
+        seg_digit_10  <= (dac_d_temp % 100) / 10;
+        seg_digit_1   <= dac_d_temp % 10;
+    end
+end
+
+always @(posedge clk or negedge rst) begin
+    if (!rst)
+        seg_clk_div <= 0;
+    else
+        seg_clk_div <= seg_clk_div + 1; // 100MHz / 2^20 = 95Hz
+end
+
+always @(posedge clk or negedge rst) begin
+    if (!rst) begin
+        seg_an_reg   <= 8'b1111_1111; 
+        seg_data_reg <= 8'b1111_1111;
+        seg_select   <= 0;
+    end else if (seg_clk_div[16] == 1'b1) begin // 약 1.5kHz (100MHz / 65536)
+        seg_clk_div[16] <= 1'b0; 
+        seg_select <= seg_select + 1;
+        if(seg_select > 2) seg_select <= 0; // 0, 1, 2 (3자리)만 스캔
+
+        case(seg_select)
+            0: begin // 1의 자리 (S7)
+                seg_an_reg <= 8'b0111_1111; // S7 (7번 자리) 켬
+                case(seg_digit_1)
+                    0: seg_data_reg <= 8'b11000000; // 0
+                    1: seg_data_reg <= 8'b11111001; // 1
+                    2: seg_data_reg <= 8'b10100100; // 2
+                    3: seg_data_reg <= 8'b10110000; // 3
+                    4: seg_data_reg <= 8'b10011001; // 4
+                    5: seg_data_reg <= 8'b10010010; // 5
+                    6: seg_data_reg <= 8'b10000010; // 6
+                    7: seg_data_reg <= 8'b11111000; // 7
+                    8: seg_data_reg <= 8'b10000000; // 8
+                    9: seg_data_reg <= 8'b10010000; // 9
+                    default: seg_data_reg <= 8'b11111111; // Off
+                endcase
+            end
+            1: begin // 10의 자리 (S6)
+                seg_an_reg <= 8'b1011_1111;
+                case(seg_digit_10)
+                    0: seg_data_reg <= 8'b11000000; // 0
+                    1: seg_data_reg <= 8'b11111001; // 1
+                    2: seg_data_reg <= 8'b10100100; // 2
+                    3: seg_data_reg <= 8'b10110000; // 3
+                    4: seg_data_reg <= 8'b10011001; // 4
+                    5: seg_data_reg <= 8'b10010010; // 5
+                    6: seg_data_reg <= 8'b10000010; // 6
+                    7: seg_data_reg <= 8'b11111000; // 7
+                    8: seg_data_reg <= 8'b10000000; // 8
+                    9: seg_data_reg <= 8'b10010000; // 9
+                    default: seg_data_reg <= 8'b11111111; // Off
+                endcase
+            end
+            2: begin // 100의 자리 (S5)
+                seg_an_reg <= 8'b1101_1111; 
+                case(seg_digit_100)
+                    0: seg_data_reg <= 8'b11000000; // 0
+                    1: seg_data_reg <= 8'b11111001; // 1
+                    2: seg_data_reg <= 8'b10100100; // 2
+                    default: seg_data_reg <= 8'b11111111; // Off
+                endcase
+            end
+            default: begin 
+                seg_an_reg <= 8'b1111_1111;
+                seg_data_reg <= 8'b1111_1111;
+            end
+        endcase
+    end
+end
+
+assign seg_an = seg_an_reg;
+assign seg_data = seg_data_reg;
+
+always @(posedge clk or negedge rst) begin
+    if(!rst) begin
+        lcd_char_100 <= 8'h30; // '0'
+        lcd_char_10  <= 8'h30; // '0'
+        lcd_char_1   <= 8'h30; // '0'
+    end else begin
+        // 위 7-Segment에서 계산한 BCD 값을 ASCII로 변환
+        lcd_char_100 <= seg_digit_100 + 8'h30;
+        lcd_char_10  <= seg_digit_10  + 8'h30;
+        lcd_char_1   <= seg_digit_1   + 8'h30;
+    end
+end
+
+parameter LCD_DELAY       = 6'd0;
+parameter LCD_FUNCTION_SET= 6'd1;
+parameter LCD_DISP_ONOFF  = 6'd2;
+parameter LCD_ENTRY_MODE  = 6'd3;
+parameter LCD_CLEAR       = 6'd4;
+parameter LCD_LINE1_ADDR  = 6'd5;
+parameter LCD_WRITE_D     = 6'd6;
+parameter LCD_WRITE_A     = 6'd7;
+parameter LCD_WRITE_C     = 6'd8;
+parameter LCD_LINE2_ADDR  = 6'd9;
+parameter LCD_WRITE_DEC   = 6'd10;
+parameter LCD_WRITE_E     = 6'd11;
+parameter LCD_WRITE_C2    = 6'd12;
+parameter LCD_WRITE_COLON = 6'd13;
+parameter LCD_WRITE_SPACE = 6'd14;
+parameter LCD_WRITE_100   = 6'd15;
+parameter LCD_WRITE_10    = 6'd16;
+parameter LCD_WRITE_1     = 6'd17;
+parameter LCD_IDLE        = 6'd18;
+
+// LCD FSM
+always @(posedge clk or negedge rst) begin
+    if (!rst) begin
+        lcd_state <= LCD_DELAY;
+        lcd_cnt <= 0;
+        LCD_E <= 0;
+        LCD_RS <= 0;
+        LCD_RW <= 0;
+        LCD_DATA <= 8'b00000000;
+    end else begin
+        lcd_cnt <= lcd_cnt + 1; // 타이밍 카운터
+        
+        if(lcd_cnt[10:5] == 0) // 약 10us간 high (100MHz / 2^5 = 3MHz)
+            LCD_E <= 1;
+        else
+            LCD_E <= 0;
+            
+        case(lcd_state)
+
+            LCD_DELAY: begin 
+                LCD_RS <= 0; LCD_RW <= 0; LCD_DATA <= 8'h00;
+                if(lcd_cnt[21:0] == 22'h3FFFFF) begin
+                    lcd_state <= LCD_FUNCTION_SET;
+                    lcd_cnt <= 0;
+                end
+            end
+            LCD_FUNCTION_SET: begin // 8bit, 2-line, 5x7 dot (0x38)
+                LCD_RS <= 0; LCD_RW <= 0; LCD_DATA <= 8'h38;
+                if(lcd_cnt[15:0] == 16'hFFFF) begin // (2^16 * 10ns = 0.65ms)
+                    lcd_state <= LCD_DISP_ONOFF;
+                    lcd_cnt <= 0;
+                end
+            end
+            LCD_DISP_ONOFF: begin // Display On, Cursor Off, Blink Off (0x0C)
+                LCD_RS <= 0; LCD_RW <= 0; LCD_DATA <= 8'h0C;
+                if(lcd_cnt[15:0] == 16'hFFFF) begin 
+                    lcd_state <= LCD_ENTRY_MODE;
+                    lcd_cnt <= 0;
+                end
+            end
+            LCD_ENTRY_MODE: begin // Entry Mode Set: Increment, No Shift (0x06)
+                LCD_RS <= 0; LCD_RW <= 0; LCD_DATA <= 8'h06;
+                if(lcd_cnt[15:0] == 16'hFFFF) begin 
+                    lcd_state <= LCD_CLEAR;
+                    lcd_cnt <= 0;
+                end
+            end
+            LCD_CLEAR: begin // Clear Display (0x01)
+                LCD_RS <= 0; LCD_RW <= 0; LCD_DATA <= 8'h01;
+                if(lcd_cnt[18:0] == 19'h7FFFF) begin // (2^19 * 10ns = 5.2ms)
+                    lcd_state <= LCD_LINE1_ADDR;
+                    lcd_cnt <= 0;
+                end
+            end
+            
+            LCD_LINE1_ADDR: begin // Set DDRAM Addr Line 1 (0x80)
+                LCD_RS <= 0; LCD_RW <= 0; LCD_DATA <= 8'h80;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_D; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_D: begin // 'D'
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= 8'h44;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_A; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_A: begin // 'A'
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= 8'h41;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_C; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_C: begin // 'C'
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= 8'h43;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_LINE2_ADDR; lcd_cnt <= 0; }
+            end
+
+            LCD_LINE2_ADDR: begin // Set DDRAM Addr Line 2 (0xC0)
+                LCD_RS <= 0; LCD_RW <= 0; LCD_DATA <= 8'hC0;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_D; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_DEC: begin // 'D'
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= 8'h44;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_E; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_E: begin // 'E'
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= 8'h45;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_C2; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_C2: begin // 'C'
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= 8'h43;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_COLON; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_COLON: begin // ':'
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= 8'h3A;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_SPACE; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_SPACE: begin // ' '
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= 8'h20;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_100; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_100: begin // 100의 자리 (ASCII)
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= lcd_char_100;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_10; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_10: begin // 10의 자리 (ASCII)
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= lcd_char_10;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_WRITE_1; lcd_cnt <= 0; }
+            end
+            LCD_WRITE_1: begin // 1의 자리 (ASCII)
+                LCD_RS <= 1; LCD_RW <= 0; LCD_DATA <= lcd_char_1;
+                if(lcd_cnt[15:0] == 16'hFFFF) { lcd_state <= LCD_IDLE; lcd_cnt <= 0; }
+            end
+            LCD_IDLE: begin // 잠시 대기 (약 0.6ms) 후 Line 2 주소로 복귀 (값 새로고침)
+                LCD_RS <= 0; LCD_RW <= 0; LCD_DATA <= 8'h00;
+                if(lcd_cnt[15:0] == 16'hFFFF) { 
+                    lcd_state <= LCD_LINE2_ADDR; // 값을 계속 새로고침
+                    lcd_cnt <= 0; 
+                end
+            end
+            default: begin
+                lcd_state <= LCD_DELAY;
+                lcd_cnt <= 0;
+            end
+        endcase
+    end
+end
+
+endmodule
